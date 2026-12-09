@@ -607,7 +607,51 @@ def _checked_values(views: Views) -> set[str]:
     return checked
 
 
-# Correccion - Poll: un valor ya validado con una lista permitida anclada no cuenta como entrada
+#: The host of a URL value: `url.hostname`, `new URL(req.query.url).host`, `u.origin`.
+_HOST_OF = (
+    r"(?P<value>new\s+URL\s*\([^;{}]*?\)|[\w$]+(?:\s*\.\s*[\w$]+)*)"
+    r"\s*\.\s*(?:hostname|host|origin)"
+)
+#: `return` or `throw` right after the condition, with or without braces.
+_LEAVES = r"\)\s*\{?\s*(?:return|throw)\b"
+#: `if (!ALLOWED.has(url.hostname)) return ...`: the branch for a host outside the list leaves.
+HOST_NOT_IN_LIST = re.compile(
+    rf"\bif\s*\(\s*!\s*[\w$.]+\s*\.\s*(?:has|includes)\s*\(\s*{_HOST_OF}\s*\)\s*{_LEAVES}"
+)
+#: `if (url.hostname !== 'api.example.com') throw ...` (or `!=`, or a constant name).
+HOST_NOT_EQUAL = re.compile(
+    rf"""\bif\s*\(\s*{_HOST_OF}\s*!==?\s*(?:'[^']*'|"[^"]*"|[\w$.]+)\s*{_LEAVES}"""
+)
+#: `const u = new URL(target)`: the value whose host `u.hostname` is.
+URL_DECLARATION = re.compile(
+    r"\b(?:const|let|var)\s+([\w$]+)\s*=\s*new\s+URL\s*\(\s*(?P<inner>[^;\n]*?)\s*\)\s*[;\n]"
+)
+
+
+def _checked_hosts(views: Views) -> list[tuple[int, str]]:
+    """URL values whose host is checked against an allow-list, with where the check is:
+    `url` in `if (!ALLOWED.has(url.hostname)) return ...` (#187). Only a branch that leaves
+    (`return`, `throw`) counts: a check that only logs protects nothing."""
+    parsed = {m.group(1): m.group("inner") for m in URL_DECLARATION.finditer(views.code)}
+    checked: list[tuple[int, str]] = []
+    for pattern in (HOST_NOT_IN_LIST, HOST_NOT_EQUAL):
+        for match in pattern.finditer(views.code):
+            value = re.sub(r"\s+", "", match.group("value"))
+            values = [value]
+            inner = re.fullmatch(r"newURL\((.*)\)", value)
+            if inner:  # `new URL(req.query.url).hostname`: the URL inside is checked
+                values = [inner.group(1)]
+            elif value in parsed:  # `u.hostname` with `const u = new URL(target)`
+                values.append(re.sub(r"\s+", "", parsed[value]))
+            for item in values:
+                checked.append((match.start(), item))
+                wrapped = re.fullmatch(r"String\((.*)\)", item)
+                if wrapped:  # `new URL(String(req.query.url))`
+                    checked.append((match.start(), wrapped.group(1)))
+    return checked
+
+
+# A value already tested against an anchored allow-list is not input any more (#106).
 def _carries_input(code: str, names: set[str], checked: set[str] = frozenset()) -> bool:
     """True if `code` holds request input, directly or through a variable from
     `_input_names`, outside of `[...]` keys. Values in `checked` (`_checked_values`) are
@@ -699,6 +743,7 @@ class JavaScriptRulesDetector(Detector):
             if _carries_input(arguments, inputs, checked):
                 report(PATH_RULE, match.start())
 
+        hosts: list[tuple[int, str]] | None = None
         for match in FETCH_CALL.finditer(code):
             span = _call_arguments(views, match.end())
             if span is None:
@@ -707,7 +752,9 @@ class JavaScriptRulesDetector(Detector):
             if FIXED_HOST.match(text[start:end]):
                 continue
             inputs = _input_names(views) if inputs is None else inputs
-            if _carries_input(_with_templates(views, start, end), inputs):
+            hosts = _checked_hosts(views) if hosts is None else hosts
+            before = {value for at, value in hosts if at < match.start()}
+            if _carries_input(_with_templates(views, start, end), inputs, before):
                 report(SSRF_RULE, match.start())
 
         findings.sort(key=lambda f: (f.line, f.rule_id))

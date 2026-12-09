@@ -416,6 +416,42 @@ def test_ssrf_not_reported(code):
     assert ids(code + "\n") == []
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        # Found by the detection corpus (#187): the host was already checked.
+        "const url = new URL(String(req.query.url));\n"
+        "if (!ALLOWED.has(url.hostname)) return res.sendStatus(400);\nconst r = await fetch(url);",
+        "const target = req.query.url;\nconst u = new URL(target);\n"
+        "if (!ALLOWED_HOSTS.includes(u.hostname)) {\n  throw new Error('host');\n}\n"
+        "await fetch(target);",
+        "const url = req.query.url;\n"
+        "if (new URL(url).hostname !== 'api.example.com') return res.sendStatus(400);\n"
+        "await fetch(url);",
+    ],
+)
+def test_ssrf_after_an_allow_list_check_not_reported(code):
+    assert ids(code + "\n") == []
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "const url = new URL(String(req.query.url));\n"
+        "if (!ALLOWED.has(url.hostname)) console.warn('odd host');\nawait fetch(url);",
+        "const url = req.query.url;\n"
+        "if (ALLOWED.has(new URL(url).hostname)) return res.sendStatus(400);\nawait fetch(url);",
+        "const url = req.query.url;\nawait fetch(url);\n"
+        "if (new URL(url).hostname !== 'a.example') return;",
+        "const url = req.query.url;\nconst other = req.query.other;\n"
+        "if (!ALLOWED.has(new URL(other).hostname)) return;\nawait fetch(url);",
+    ],
+    ids=["only logs", "inverted", "after the request", "another value"],
+)
+def test_ssrf_with_a_check_that_does_not_protect_still_reported(code):
+    assert ids(code + "\n") == ["ZTG-JS-009"]
+
+
 def test_hook_end_to_end(tmp_path):
     path = tmp_path / "api.ts"
     path.write_text("db.query(`SELECT * FROM t WHERE id = ${req.params.id}`);\n", encoding="utf-8")

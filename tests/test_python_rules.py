@@ -419,6 +419,68 @@ def test_ssrf_not_reported(body):
     assert ids(view(body)) == []
 
 
+HOST = "urlparse(url).hostname"
+URL_SOURCE = 'url = request.args["url"]\n'
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Found by the detection corpus (#187): the host was already checked.
+        f"if {HOST} not in ALLOWED_HOSTS:\n    abort(400)\nreturn requests.get(url).text",
+        "host = urlparse(url).netloc\nif host not in ALLOWED:\n    raise ValueError(host)\n"
+        "return requests.get(url).text",
+        "parsed = urlparse(url)\nif not parsed.hostname in ALLOWED:\n    return 'no', 400\n"
+        "return requests.get(url).text",
+        f"if {HOST} in ALLOWED:\n    return requests.get(url).text\nreturn 'no', 400",
+        f"if {HOST} != 'api.example.com':\n    abort(400)\nreturn requests.get(url).text",
+        f"if not url or {HOST} not in ALLOWED:\n    abort(400)\nreturn requests.get(url).text",
+        "if url not in ALLOWED_URLS:\n    abort(400)\nreturn requests.get(url).text",
+    ],
+)
+def test_ssrf_after_an_allow_list_check_not_reported(body):
+    assert ids(view(URL_SOURCE + body)) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"if {HOST} not in ALLOWED_HOSTS:\n    print('odd host')\nreturn requests.get(url).text",
+        f"if {HOST} in ALLOWED_HOSTS:\n    abort(400)\nreturn requests.get(url).text",
+        f"r = requests.get(url).text\nif {HOST} not in ALLOWED_HOSTS:\n    abort(400)\nreturn r",
+        f"if {HOST} not in ALLOWED_HOSTS:\n    abort(400)\nurl = request.args['other']\n"
+        "return requests.get(url).text",
+        "other = request.args['o']\nif urlparse(other).hostname not in ALLOWED:\n    abort(400)\n"
+        "return requests.get(url).text",
+        "if url not in request.args:\n    abort(400)\nreturn requests.get(url).text",
+        f"if url and {HOST} not in ALLOWED:\n    abort(400)\nreturn requests.get(url).text",
+    ],
+    ids=[
+        "only logs",
+        "inverted",
+        "after the request",
+        "reassigned",
+        "another value",
+        "request keys",
+        "skipped when empty",
+    ],
+)
+def test_ssrf_with_a_check_that_does_not_protect_still_reported(body):
+    assert ids(view(URL_SOURCE + body)) == ["ZTG-PY-010"]
+
+
+def test_a_check_in_another_function_does_not_count():
+    code = view(URL_SOURCE + f"if {HOST} not in ALLOWED:\n    abort(400)") + (
+        "\ndef other():\n    url = request.args['url']\n    return requests.get(url).text\n"
+    )
+    assert ids(code) == ["ZTG-PY-010"]
+
+
+def test_path_after_an_allow_list_check_not_reported():
+    body = 'f = request.args["f"]\nif f not in ALLOWED_FILES:\n    abort(404)\nreturn send_file(f)'
+    assert ids(view(body)) == []
+
+
 # --- ZTG-PY-011 CSRF protection turned off (#47) --------------------------------------------
 
 

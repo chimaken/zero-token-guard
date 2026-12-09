@@ -224,6 +224,13 @@ OTHER_RUNNERS = frozenset({"asyncio", "uvicorn", "subprocess", "trio", "anyio"})
 #: A URL whose scheme and host are written in the code: only the path can change.
 FIXED_HOST = re.compile(r"^[a-z][a-z0-9+.\-]*://[^/{}]+/", re.IGNORECASE)
 
+#: Parts of a parsed URL that name its host: `urlparse(url).hostname`, `parsed.netloc`.
+HOST_PARTS = frozenset({"hostname", "netloc", "host"})
+#: Calls that parse a URL: `urlparse(url)`, `urlsplit(url)`, `httpx.URL(url)`.
+URL_PARSERS = frozenset({"urlparse", "urlsplit", "URL"})
+#: Calls that end a view, like `raise`: `abort(400)` in Flask.
+LEAVING_CALLS = frozenset({"abort"})
+
 #: Settings files where DEBUG = True is fine.
 DEV_SETTINGS_WORDS = ("dev", "local", "test", "debug", "example", "sample")
 
@@ -445,6 +452,9 @@ class _Scope:
         self.assigned: dict[str, list[ast.expr]] = {}
         #: Parameters that come from the request (route parameters).
         self.inputs = inputs or set()
+        #: Names checked against an allow-list on the way here (#187): `url` after
+        #: `if urlparse(url).hostname not in ALLOWED_HOSTS: abort(400)`.
+        self.checked: set[str] = set()
 
     def add(self, name: str, value: ast.expr) -> None:
         self.assigned.setdefault(name, []).append(value)
@@ -485,6 +495,7 @@ class _Visitor(ast.NodeVisitor):
         for target in node.targets:
             if isinstance(target, ast.Name):
                 self.scopes[-1].add(target.id, node.value)
+                self.scopes[-1].checked.discard(target.id)  # a new value is not checked
             if _names_csrf_setting(target) and _is_constant(node.value, False):
                 self._report_csrf_off(node)
 
@@ -499,6 +510,101 @@ class _Visitor(ast.NodeVisitor):
         if isinstance(node.target, ast.Name) and isinstance(node.op, ast.Add):
             added = ast.BinOp(left=ast.Constant(""), op=ast.Add(), right=node.value)
             self.scopes[-1].add(node.target.id, added)
+
+    # --- allow-list checks (#187) ---
+
+    def visit_If(self, node: ast.If) -> None:
+        """A branch that runs only for allowed values protects what it contains, and a branch
+        for values outside the list that leaves (`abort`, `raise`, `return`) protects the rest
+        of the function."""
+        self.visit(node.test)
+        scope = self.scopes[-1]
+        when_true = self._allowed(node.test, outcome=True)
+        when_false = self._allowed(node.test, outcome=False)
+        self._visit_branch(node.body, when_true)
+        self._visit_branch(node.orelse, when_false)
+        if _leaves(node.body):
+            scope.checked |= when_false
+        if node.orelse and _leaves(node.orelse):
+            scope.checked |= when_true
+
+    def _visit_branch(self, statements: list[ast.stmt], checked: set[str]) -> None:
+        scope = self.scopes[-1]
+        added = checked - scope.checked
+        scope.checked |= added
+        for statement in statements:
+            self.visit(statement)
+        scope.checked -= added
+
+    def _allowed(self, test: ast.AST, outcome: bool) -> set[str]:
+        """Names that are on an allow-list when `test` is `outcome`: `url` for
+        `urlparse(url).hostname in ALLOWED_HOSTS` when True, or for `not in` when False."""
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            return self._allowed(test.operand, not outcome)
+        if isinstance(test, ast.BoolOp):
+            # `a and b` true means both are; `a or b` false means neither is.
+            if isinstance(test.op, ast.And) == outcome:
+                return set().union(*(self._allowed(value, outcome) for value in test.values))
+            return set()
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
+            return set()
+        op, left, right = test.ops[0], test.left, test.comparators[0]
+        if isinstance(op, ast.In | ast.NotIn):
+            # A list, set or name of allowed values; not a string, nor the request itself.
+            if isinstance(right, ast.Constant) or self._from_request(right):
+                return set()
+            checked, positive = self._checked_value(left), isinstance(op, ast.In)
+        elif isinstance(op, ast.Eq | ast.NotEq):
+            checked, other = self._checked_value(left), right
+            if checked is None:
+                checked, other = self._checked_value(right), left
+            if not (_is_constant(other) or isinstance(other, ast.Name | ast.Attribute)):
+                return set()
+            if self._from_request(other):
+                return set()
+            positive = isinstance(op, ast.Eq)
+        else:
+            return set()
+        return {checked} if checked is not None and positive == outcome else set()
+
+    def _checked_value(self, node: ast.AST, depth: int = 0) -> str | None:
+        """The variable that a compared value stands for: `url` for `url`, for
+        `urlparse(url).hostname`, and for `host` after `host = urlparse(url).netloc`."""
+        if depth > MAX_DEPTH:
+            return None
+        if isinstance(node, ast.Attribute) and node.attr in HOST_PARTS:
+            return self._url_owner(node.value, depth + 1)
+        if isinstance(node, ast.Name):
+            values = self.scopes[-1].assigned.get(node.id, [])
+            owners = {self._host_owner(value, depth + 1) for value in values}
+            if len(owners) == 1 and None not in owners:
+                return owners.pop()
+            return node.id
+        return None
+
+    def _host_owner(self, node: ast.AST, depth: int) -> str | None:
+        """For `urlparse(url).hostname`, `url`; None for anything that is not a host."""
+        if isinstance(node, ast.Attribute) and node.attr in HOST_PARTS and depth <= MAX_DEPTH:
+            return self._url_owner(node.value, depth + 1)
+        return None
+
+    def _url_owner(self, node: ast.AST, depth: int) -> str | None:
+        """For `urlparse(url)`, `urlparse(str(url))` or `parsed` (`parsed = urlparse(url)`),
+        `url`; for a plain name, that name."""
+        if depth > MAX_DEPTH:
+            return None
+        if isinstance(node, ast.Call) and node.args and _name(node.func) in {*URL_PARSERS, "str"}:
+            return self._url_owner(node.args[0], depth + 1)
+        if isinstance(node, ast.Name):
+            values = self.scopes[-1].assigned.get(node.id, [])
+            if values and all(
+                isinstance(v, ast.Call) and _name(v.func) in URL_PARSERS for v in values
+            ):
+                owners = {self._url_owner(value, depth + 1) for value in values}
+                if len(owners) == 1 and None not in owners:
+                    return owners.pop()
+            return node.id
+        return None
 
     # --- string building ---
 
@@ -557,6 +663,8 @@ class _Visitor(ast.NodeVisitor):
             return False
         if isinstance(node, ast.Name):
             scope = self.scopes[-1]
+            if node.id in scope.checked:
+                return False
             return node.id in scope.inputs or any(
                 self._from_request(value, depth + 1) for value in scope.assigned.get(node.id, [])
             )
@@ -720,6 +828,20 @@ class _Visitor(ast.NodeVisitor):
         # `return jsonify(traceback.format_exc()), 500` matches twice: report it once.
         if not any(f.rule_id == rule.rule_id and f.line == line for f in self.findings):
             self.findings.append(rule.finding(self.path, line))
+
+
+def _leaves(statements: list[ast.stmt]) -> bool:
+    """The block ends the function: `return`, `raise` or `abort(...)` as its last statement."""
+    if not statements:
+        return False
+    last = statements[-1]
+    if isinstance(last, ast.Return | ast.Raise):
+        return True
+    return (
+        isinstance(last, ast.Expr)
+        and isinstance(last.value, ast.Call)
+        and _name(last.value.func) in LEAVING_CALLS
+    )
 
 
 def _is_production_settings(path: Path) -> bool:
